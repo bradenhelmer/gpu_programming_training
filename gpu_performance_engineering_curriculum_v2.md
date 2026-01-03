@@ -1143,6 +1143,76 @@ cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH);
 
 ---
 
+## 4.4 Stream-Ordered Memory Allocation
+
+### The Problem with Traditional Allocation
+
+```cuda
+// cudaMalloc is SYNCHRONOUS and SERIALIZING
+cudaMalloc(&ptr, size);  // Blocks until all prior work completes!
+
+// In iterative algorithms, this kills concurrency:
+for (int i = 0; i < iterations; i++) {
+    cudaMalloc(&temp, size);       // SYNC POINT - kills overlap
+    kernel<<<...>>>(temp);
+    cudaFree(temp);                // Another sync point
+}
+```
+
+### Memory Pools: Amortized Allocation
+
+```cuda
+// Create a memory pool
+cudaMemPool_t pool;
+cudaDeviceGetDefaultMemPool(&pool, device);
+
+// Configure pool properties
+cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
+
+// Allocations from pool are FAST (no sync)
+cudaMallocAsync(&ptr1, size1, stream);
+kernel1<<<..., stream>>>(ptr1);
+cudaFreeAsync(ptr1, stream);  // Returned to pool, not OS
+
+cudaMallocAsync(&ptr2, size2, stream);  // May reuse ptr1's memory!
+kernel2<<<..., stream>>>(ptr2);
+```
+
+### Stream-Ordered Semantics
+
+```cuda
+// Memory is "allocated" when all prior work in stream completes
+// Memory is "freed" when all prior work in stream completes
+
+cudaStream_t stream1, stream2;
+
+cudaMallocAsync(&ptr, size, stream1);
+kernel_A<<<..., stream1>>>(ptr);
+
+// ptr is NOT safe to use in stream2 yet!
+// Must synchronize or establish dependency
+
+cudaEventRecord(event, stream1);
+cudaStreamWaitEvent(stream2, event);
+kernel_B<<<..., stream2>>>(ptr);  // Now safe
+```
+
+### ⚠️ Pitfall: Pool Fragmentation
+
+```cuda
+// Different allocation sizes can fragment the pool
+for (int i = 0; i < 1000; i++) {
+    cudaMallocAsync(&ptrs[i], random_size(), stream);  // Varying sizes!
+}
+// Pool becomes fragmented → future large allocations may fail
+
+// SOLUTION: Use size classes or separate pools for different sizes
+cudaMemPoolCreate(&small_pool, &props);  // For < 1 MB
+cudaMemPoolCreate(&large_pool, &props);  // For >= 1 MB
+```
+
+---
+
 # Pillar 5: Profiling, Bottlenecks, & Debugging
 
 ## 5.1 Nsight Compute: The Performance X-Ray
@@ -1364,179 +1434,1231 @@ CUDA_CHECK(cudaMemcpy(...));
 
 ---
 
-# Practical Exercises
+# Pillar 6: PTX/SASS Analysis & Compiler Interaction
 
-These exercises are designed to force the mental model shift. You'll need to think parallel-first, not sequential-first.
+## 6.1 The Compilation Pipeline
+
+### Understanding the Layers
+
+```
+CUDA C++ Source
+      │
+      ▼ (nvcc frontend)
+    PTX (Parallel Thread Execution)
+      │  - Virtual ISA
+      │  - Unlimited virtual registers
+      │  - Architecture-independent
+      ▼ (ptxas)
+    SASS (Shader Assembly)
+      │  - Native machine code
+      │  - Physical registers
+      │  - Architecture-specific
+      ▼
+  Binary (cubin/fatbin)
+```
+
+### Extracting Intermediate Representations
+
+```bash
+# Generate PTX (virtual ISA)
+nvcc -ptx kernel.cu -o kernel.ptx
+
+# Generate SASS (native assembly) from compiled binary
+cuobjdump -sass kernel.o
+
+# Generate both PTX and SASS with source correlation
+nvcc -lineinfo -ptx kernel.cu
+cuobjdump -sass -source kernel.o
+
+# See all compiler decisions
+nvcc -Xptxas -v kernel.cu 2>&1
+# Output:
+# ptxas info: Compiling entry function '_Z8myKernelPfS_i'
+# ptxas info: Used 32 registers, 4096 bytes smem, 0 bytes cmem[0]
+```
 
 ---
 
-## Exercise 1: Histogram (Intermediate)
+## 6.2 PTX Fundamentals
 
-### Problem Statement
+### Virtual Register Model
 
-Implement a histogram kernel for 1 million 8-bit values (0-255) into 256 bins.
+```ptx
+// PTX uses unlimited virtual registers
+// Compiler (ptxas) maps these to physical registers
 
-**Baseline (naive atomics)**: ~15 GB/s effective bandwidth due to atomic contention.
+.reg .f32 %f<100>;    // Declare 100 float registers
+.reg .pred %p<10>;    // Declare 10 predicate registers
+.reg .b32 %r<50>;     // Declare 50 32-bit registers
 
-### Success Criteria
-
-1. Achieve **>150 GB/s** effective bandwidth (10x improvement)
-2. Handle any input size (not just powers of 2)
-3. Results must be bit-exact with CPU reference
-
-### Constraints
-
-- Must use **shared memory privatization** (per-block histograms)
-- Must use **warp-level aggregation** before atomics
-- Must NOT have shared memory bank conflicts
-
-### Scaffolding & Hints
-
-```
-Phase 1: Per-Warp Private Histograms
-- Each warp maintains 256 bins in shared memory
-- 8 warps × 256 bins × 4 bytes = 8 KB shared memory per block
-- No atomics within warp (use warp shuffle to aggregate identical values)
-
-Phase 2: Intra-Block Reduction
-- Reduce 8 warp histograms → 1 block histogram
-- Use parallel reduction pattern
-
-Phase 3: Global Accumulation
-- Each block atomicAdds its histogram to global result
-- 256 atomics per block (acceptable)
-
-Bank Conflict Avoidance:
-- Interleave warp histograms: hist[warp_id + bin * NUM_WARPS]
-- Or use padding: hist[warp_id][bin + (bin / 32)]
+// Actual usage
+ld.global.f32 %f1, [%rd1];
+add.f32 %f2, %f1, %f3;
+st.global.f32 [%rd2], %f2;
 ```
 
-### Key Insight
+### Memory Space Qualifiers
 
-The naive approach has 32 threads competing for potentially the same bin. With warp-level vote functions, you can count duplicates BEFORE the atomic, reducing contention by up to 32x.
+```ptx
+// Global memory (device DRAM)
+ld.global.f32 %f1, [%rd1];
+
+// Shared memory (on-chip, per-block)
+ld.shared.f32 %f2, [%r1];
+
+// Local memory (per-thread, but in DRAM - slow!)
+ld.local.f32 %f3, [%r2];
+
+// Constant memory (cached, broadcast)
+ld.const.f32 %f4, [const_data];
+
+// Parameter memory (kernel arguments)
+ld.param.f32 %f5, [param0];
+```
+
+### Predication vs. Branching
+
+```ptx
+// BRANCHING: Divergent path
+@%p1 bra LABEL1;      // If p1, jump to LABEL1
+    // ... false path ...
+    bra LABEL2;
+LABEL1:
+    // ... true path ...
+LABEL2:
+
+// PREDICATION: No divergence, both paths execute
+// Instruction only commits if predicate is true
+@%p1 add.f32 %f1, %f2, %f3;   // Only executes if p1 is true
+@!%p1 sub.f32 %f1, %f2, %f3;  // Only executes if p1 is false
+```
 
 ---
 
-## Exercise 2: Parallel Merge Sort (Advanced)
+## 6.3 SASS Analysis
 
-### Problem Statement
+### Instruction Format
 
-Implement GPU merge sort for 100 million 32-bit integers.
+```sass
+// SASS instructions have this general format:
+/*ADDR*/  /*PRED*/ OPCODE.MODIFIER DEST, SRC1, SRC2;
 
-**Baseline (thrust::sort)**: ~450 M elements/second on modern GPU.
-
-### Success Criteria
-
-1. Achieve **>300 M elements/second** (within 70% of thrust)
-2. Implement from scratch—no cuDNN, thrust, or CUB
-3. Must handle non-power-of-2 sizes
-
-### Constraints
-
-- Must implement a **bitonic sort** for small tiles in shared memory
-- Must implement **parallel merge** using binary search for large segments
-- Must use **multiple streams** for concurrent operations
-
-### Scaffolding & Hints
-
-```
-Stage 1: Small-Tile Sorting (shared memory)
-- Load 1024-2048 elements into shared memory
-- Use bitonic sort (no compare-exchange branches, just min/max)
-- Bank-conflict-free indexing for butterfly pattern
-
-Stage 2: Parallel Merge of Sorted Tiles
-- Given two sorted sequences A[m] and B[n], merge to C[m+n]
-- For each output position i in C:
-  - Binary search to find split points in A and B
-  - C[i] = min of candidates
-
-Stage 3: Multi-Level Merge
-- First merge: 1K + 1K → 2K (many parallel merges)
-- Second merge: 2K + 2K → 4K
-- Continue until single sorted array
-- Use different streams for independent merges at each level
-
-Optimization Targets:
-- Bitonic sort: Fully utilize shared memory bandwidth
-- Parallel merge: Coalesced writes to output
-- Multi-level: Overlap computation across merge levels
+// Example:
+/*0090*/  @P0 FFMA R4, R2, R3, R4;
+//  │      │   │    │    │   │   └── Source 3 (accumulator)
+//  │      │   │    │    │   └────── Source 2
+//  │      │   │    │    └────────── Source 1
+//  │      │   │    └─────────────── Destination register
+//  │      │   └──────────────────── Fused Multiply-Add (Float)
+//  │      └──────────────────────── Predicate (execute if P0 true)
+//  └─────────────────────────────── Instruction address
 ```
 
-### Key Insight
+### Key SASS Instructions to Recognize
 
-The merge phase is memory-bound. The binary search is compute-bound. Balance them by having the right granularity—too-fine binary searches waste compute; too-coarse wastes memory bandwidth on unneeded reads.
+```sass
+// Memory Operations
+LDG.E.128 R4, [R2];          // Load Global, 128-bit (float4)
+STG.E.128 [R2], R4;          // Store Global, 128-bit
+LDS.128 R4, [R2];            // Load Shared, 128-bit
+STS.128 [R2], R4;            // Store Shared, 128-bit
+
+// Compute Operations  
+FFMA R4, R2, R3, R4;         // Fused Multiply-Add: R4 = R2*R3 + R4
+FADD R4, R2, R3;             // Float Add
+FMUL R4, R2, R3;             // Float Multiply
+
+// Control Flow
+BRA 0x100;                   // Branch (unconditional)
+@P0 BRA 0x100;               // Branch if P0
+SYNC;                        // Warp synchronization
+BAR.SYNC 0;                  // Block barrier (__syncthreads)
+
+// Warp Operations (Volta+)
+SHFL.IDX R4, R2, R3, 0x1f;   // Warp shuffle
+VOTE.ALL P0, PT, P1;         // Warp vote
+```
+
+### Identifying Performance Issues in SASS
+
+```sass
+// PROBLEM: Register spilling (look for local memory)
+STL [R1], R4;                // Store Local - SPILL!
+LDL R4, [R1];                // Load Local - SPILL!
+
+// PROBLEM: Uncoalesced access (multiple memory ops for same request)
+LDG.E R4, [R2];              // Load 1
+LDG.E R5, [R2+0x4];          // Load 2  (should be single LDG.E.64)
+
+// PROBLEM: Bank conflicts (look for LDS with stride patterns)
+LDS R4, [R2];
+LDS R5, [R2+0x80];           // Same bank if stride = 128 bytes!
+
+// GOOD: Instruction-level parallelism (independent operations)
+LDG.E R4, [R2];              // Load 1
+LDG.E R5, [R6];              // Load 2 (independent, can overlap)
+FFMA R8, R10, R11, R12;      // Compute (can execute during loads)
+```
 
 ---
 
-## Exercise 3: Sparse Matrix-Vector (SpMV) on Irregular Graph (Expert/Architect)
+## 6.4 Compiler Behavior & Control
 
-### Problem Statement
+### Influencing Register Allocation
 
-Implement SpMV for a **power-law graph** stored in CSR format. The graph has 10M vertices and 100M edges with highly skewed degree distribution (some vertices have 100,000+ neighbors, most have <10).
+```cuda
+// __launch_bounds__ tells compiler expected occupancy
+__global__ __launch_bounds__(256, 4)  // 256 threads/block, 4 blocks/SM
+void kernel() {
+    // Compiler targets 256*4 = 1024 threads per SM
+    // With 65536 regs/SM: 65536/1024 = 64 regs/thread max
+}
 
-**Baseline (cuSPARSE)**: ~12 GFLOPS on this irregular structure.
-
-### Success Criteria
-
-1. Achieve **>15 GFLOPS** (exceed cuSPARSE on irregular data)
-2. Achieve **>80% of theoretical peak bandwidth** for your access pattern
-3. Demonstrate **<10% load imbalance** via profiling
-
-### Constraints
-
-- Must implement **warp-centric processing** (one warp per row)
-- Must implement **load balancing** for high-degree vertices
-- Must use **L2 cache persistence hints** for frequently accessed vector elements
-- Must provide **Nsight Compute report** showing warp efficiency metrics
-
-### Scaffolding & Hints
-
-```
-Challenge 1: Degree Skew
-- Power-law: degree distribution follows Zipf's law
-- Some rows have 100K non-zeros (one warp is overwhelmed)
-- Some rows have 1 non-zero (31 threads idle)
-
-Solution Approaches:
-
-Approach A: Row Binning
-- Pre-partition rows by degree:
-  - Bin 1 (degree 1-32): One row per warp, threads handle elements
-  - Bin 2 (degree 33-1024): Multiple warps per row
-  - Bin 3 (degree 1024+): Entire block per row, parallel reduction
-- Launch separate kernels per bin
-
-Approach B: Merge-Based Distribution
-- Treat all elements as a flat array
-- Partition into equal chunks across all threads
-- Each thread binary-searches to find its row boundaries
-- Requires per-row atomic reduction
-
-Challenge 2: Irregular Vector Access
-- y[row] += A[row][col] * x[col]
-- x[col] accesses are scattered (cache misses)
-
-Solution:
-- Sort columns within each row (improves cache hits)
-- Use L2 persistence hints for x vector
-- Consider storing x in texture memory (spatial locality cache)
-
-Challenge 3: Output Reduction
-- Multiple threads/warps contributing to same y[row]
-- Atomics would serialize
-
-Solution:
-- Warp-level shuffle to aggregate before writing
-- Use warp-aggregated atomics (one atomic per warp, not per thread)
+// Explicit register limit (can cause spilling!)
+// nvcc --maxrregcount=32 kernel.cu
 ```
 
-### Key Insight
+### Controlling Unrolling
 
-This problem has no single optimal solution. The expert approach is to **profile the input distribution** and select (or combine) algorithms accordingly. Your implementation should include:
-1. A degree histogram analyzer
-2. Algorithm selection based on distribution
-3. Documented trade-offs in your design
+```cuda
+// Full unroll (increases register pressure, code size)
+#pragma unroll
+for (int i = 0; i < 8; i++) { ... }
+
+// Partial unroll (balance between ILP and pressure)
+#pragma unroll 4
+for (int i = 0; i < N; i++) { ... }
+
+// No unroll (minimize code size)
+#pragma unroll 1
+for (int i = 0; i < N; i++) { ... }
+```
+
+### Inlining Control
+
+```cuda
+// Force inline (may bloat code)
+__forceinline__ __device__ float helper(float x) { ... }
+
+// Prevent inline (reduce I-cache pressure for cold paths)
+__noinline__ __device__ void error_handler() { ... }
+```
+
+### ⚠️ Pitfall: Compiler Reordering Memory Operations
+
+```cuda
+// You write:
+data[idx] = value;
+__threadfence();
+flag = 1;
+
+// Compiler MIGHT reorder (without volatile):
+flag = 1;              // Moved up!
+data[idx] = value;
+__threadfence();       // Now useless
+
+// SOLUTION: Use volatile for synchronization variables
+volatile int* flag_ptr = &flag;
+```
+
+---
+
+## 6.5 Reverse-Engineering Compiler Decisions
+
+### Methodology
+
+```bash
+# Step 1: Compile with debug info
+nvcc -G -lineinfo kernel.cu -o kernel
+
+# Step 2: Extract SASS with source correlation
+cuobjdump -sass -source kernel
+
+# Step 3: Look for:
+# - Register count (does it match expectations?)
+# - Spill operations (STL/LDL)
+# - Memory operation width (LDG.E vs LDG.E.128)
+# - Branch vs predication
+# - Unroll factor
+```
+
+### Example Analysis
+
+```cuda
+// Source code
+__global__ void vectorAdd(float* a, float* b, float* c, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        c[idx] = a[idx] + b[idx];
+    }
+}
+```
+
+```sass
+// Compiled SASS (simplified)
+/*0000*/  MOV R1, c[0x0][0x28];           // Load blockDim.x
+/*0010*/  S2R R0, SR_CTAID.X;             // blockIdx.x
+/*0020*/  S2R R3, SR_TID.X;               // threadIdx.x
+/*0030*/  IMAD R0, R0, R1, R3;            // idx = blockIdx.x * blockDim.x + threadIdx.x
+/*0040*/  ISETP.GE.AND P0, PT, R0, c[0x0][0x170], PT;  // idx >= n?
+/*0050*/  @P0 EXIT;                       // Early exit if out of bounds
+/*0060*/  SHL R2, R0, 0x2;                // idx * 4 (byte offset)
+/*0070*/  IADD R4, R2, c[0x0][0x160];     // a + offset
+/*0080*/  IADD R6, R2, c[0x0][0x168];     // b + offset
+/*0090*/  LDG.E R4, [R4];                 // Load a[idx]
+/*00a0*/  LDG.E R5, [R6];                 // Load b[idx]
+/*00b0*/  IADD R2, R2, c[0x0][0x158];     // c + offset
+/*00c0*/  FADD R4, R4, R5;                // a[idx] + b[idx]
+/*00d0*/  STG.E [R2], R4;                 // Store c[idx]
+/*00e0*/  EXIT;
+```
+
+**Analysis**:
+- Uses 7 registers (R0-R6) - efficient
+- No spilling (no STL/LDL)
+- Scalar loads (LDG.E) - could be vectorized for better bandwidth
+- Clean predicated exit - no warp divergence for boundary check
+
+---
+
+# Pillar 7: Kernel Fusion Strategies
+
+## 7.1 The Fusion Imperative
+
+### The GPU-Mindset Translation
+
+| CPU Thinking | GPU Thinking |
+|--------------|--------------|
+| Function calls are cheap | Kernel launches have 5-10µs overhead each |
+| Memory hierarchy handles intermediates | Global memory round-trips dominate runtime |
+| Compilers auto-optimize across functions | Kernel boundaries are optimization barriers |
+
+### The Mathematics of Fusion
+
+```
+Unfused (3 kernels):
+- Memory traffic: 3×N reads + 3×N writes = 6×N×sizeof(float)
+- Launch overhead: 3 × 5µs = 15µs
+
+Fused (1 kernel):
+- Memory traffic: N reads + N writes = 2×N×sizeof(float)
+- Launch overhead: 1 × 5µs = 5µs
+
+Savings: 67% bandwidth reduction + 67% launch overhead reduction
+```
+
+---
+
+## 7.2 Vertical Fusion (Pipeline Fusion)
+
+### Pattern: Sequential Operations
+
+```cuda
+// UNFUSED: Each kernel reads from and writes to global memory
+__global__ void relu(float* in, float* out, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = fmaxf(0, in[idx]);
+}
+
+__global__ void add(float* a, float* b, float* out, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = a[idx] + b[idx];
+}
+
+__global__ void scale(float* in, float* out, float s, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) out[idx] = in[idx] * s;
+}
+
+// Usage: 3 kernel launches, 3 global memory round-trips
+relu<<<grid, block>>>(x, tmp1, n);
+add<<<grid, block>>>(tmp1, bias, tmp2, n);
+scale<<<grid, block>>>(tmp2, out, 0.5f, n);
+```
+
+```cuda
+// FUSED: Single kernel, single memory round-trip
+__global__ void fused_relu_add_scale(
+    float* x, float* bias, float* out, float s, int n
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        float val = x[idx];
+        val = fmaxf(0, val);           // ReLU
+        val = val + bias[idx];         // Add
+        val = val * s;                 // Scale
+        out[idx] = val;
+    }
+}
+```
+
+### When Vertical Fusion Helps
+
+- **Element-wise operations**: Each output depends on inputs at same index
+- **Low arithmetic intensity**: Memory bandwidth is the bottleneck
+- **Sequential dependencies**: B needs A's output, C needs B's output
+
+### When Vertical Fusion Hurts
+
+- **Register pressure explosion**: Too many temporaries live simultaneously
+- **Divergent control flow**: Different operations have different conditionals
+- **Reduced parallelism**: Fusion might reduce block count
+
+---
+
+## 7.3 Horizontal Fusion (Width Fusion)
+
+### Pattern: Independent Operations
+
+```cuda
+// UNFUSED: Two independent kernels, two launches
+__global__ void process_A(float* a, float* out_a, int n) { ... }
+__global__ void process_B(float* b, float* out_b, int n) { ... }
+
+// Usage: 2 launches, but kernels might not fill GPU
+process_A<<<grid_a, block>>>(a, out_a, n_a);
+process_B<<<grid_b, block>>>(b, out_b, n_b);
+```
+
+```cuda
+// FUSED: Single kernel handles both, better occupancy
+__global__ void fused_process_AB(
+    float* a, float* out_a, int n_a,
+    float* b, float* out_b, int n_b
+) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    // First half of blocks process A
+    if (blockIdx.x < gridDim.x / 2) {
+        if (idx < n_a) {
+            out_a[idx] = process_element_A(a[idx]);
+        }
+    }
+    // Second half process B  
+    else {
+        int b_idx = idx - (gridDim.x / 2) * blockDim.x;
+        if (b_idx < n_b) {
+            out_b[b_idx] = process_element_B(b[b_idx]);
+        }
+    }
+}
+```
+
+### When Horizontal Fusion Helps
+
+- **Small kernels**: Neither alone saturates the GPU
+- **Similar resource requirements**: Both need similar registers/shared memory
+- **Independent work**: No data dependencies between them
+
+---
+
+## 7.4 Tiled Fusion with Shared Memory
+
+### Pattern: Operations with Data Reuse
+
+```cuda
+// CONCEPT: Fuse operations that share data through shared memory
+// Example: Matrix multiply followed by bias add and activation
+
+__global__ void fused_matmul_bias_relu(
+    float* A, float* B, float* bias, float* C,
+    int M, int N, int K
+) {
+    __shared__ float tileA[TILE_SIZE][TILE_SIZE];
+    __shared__ float tileB[TILE_SIZE][TILE_SIZE];
+    
+    float sum = 0.0f;
+    
+    // Tiled matrix multiply
+    for (int t = 0; t < K; t += TILE_SIZE) {
+        // Load tiles...
+        tileA[ty][tx] = A[row * K + t + tx];
+        tileB[ty][tx] = B[(t + ty) * N + col];
+        __syncthreads();
+        
+        // Compute partial dot product
+        for (int k = 0; k < TILE_SIZE; k++) {
+            sum += tileA[ty][k] * tileB[k][tx];
+        }
+        __syncthreads();
+    }
+    
+    // FUSED: Bias add and ReLU happen in registers
+    // No extra global memory traffic!
+    sum += bias[col];
+    sum = fmaxf(0, sum);
+    
+    C[row * N + col] = sum;
+}
+```
+
+---
+
+## 7.5 Automatic Fusion Considerations
+
+### Framework-Level Fusion (PyTorch, TensorFlow)
+
+```python
+# PyTorch 2.0+ automatic fusion
+@torch.compile
+def model(x):
+    x = F.relu(x)
+    x = x + bias
+    x = x * scale
+    return x
+
+# torch.compile will fuse these into a single kernel
+```
+
+### When Manual Fusion Beats Automatic
+
+- **Complex access patterns**: Frameworks may not recognize reuse opportunities
+- **Domain-specific knowledge**: You know the data characteristics
+- **Precision requirements**: Control over intermediate precision
+
+### ⚠️ Pitfall: Over-Fusion
+
+```cuda
+// TOO MUCH FUSION: Register pressure kills occupancy
+__global__ void mega_fused_kernel(...) {
+    float r1, r2, r3, r4, r5, r6, r7, r8;  // Need all these live
+    float r9, r10, r11, r12, r13, r14, r15, r16;
+    // ... 50 more registers ...
+    
+    // Result: Spilling to local memory, worse than unfused!
+}
+
+// SOLUTION: Profile register usage, split if occupancy drops too low
+```
+
+---
+
+# Pillar 8: Warp Specialization
+
+## 8.1 The Concept
+
+### Beyond Uniform Execution
+
+Traditional GPU programming assumes all threads do the same work. Warp specialization breaks this assumption: different warps within a block play different roles.
+
+```
+Traditional:
+┌─────────────────────────────────────────────────┐
+│ All warps: Load → Compute → Store               │
+└─────────────────────────────────────────────────┘
+
+Warp Specialized:
+┌─────────────────────────────────────────────────┐
+│ Warp 0-3: Load data (producers)                 │
+│ Warp 4-7: Compute on loaded data (consumers)    │
+│           ↕ Communicate via shared memory       │
+└─────────────────────────────────────────────────┘
+```
+
+### Why Specialize?
+
+- **Asymmetric resource needs**: Loading needs memory bandwidth, computing needs ALUs
+- **Pipeline overlap**: Producers load next tile while consumers process current
+- **Reduced synchronization**: Warps don't need full-block barriers
+
+---
+
+## 8.2 Producer-Consumer Pattern
+
+### Basic Structure
+
+```cuda
+__global__ void warp_specialized_kernel(float* input, float* output, int n) {
+    __shared__ float buffer[2][TILE_SIZE];  // Double buffer
+    __shared__ int ready[2];                 // Signaling flags
+    
+    int warp_id = threadIdx.x / 32;
+    int lane_id = threadIdx.x % 32;
+    int num_warps = blockDim.x / 32;
+    
+    // Initialize flags
+    if (threadIdx.x < 2) ready[threadIdx.x] = 0;
+    __syncthreads();
+    
+    // PRODUCER WARPS (first half)
+    if (warp_id < num_warps / 2) {
+        for (int tile = warp_id; tile < num_tiles; tile += num_warps / 2) {
+            int buf_idx = tile % 2;
+            
+            // Wait for consumers to finish with this buffer
+            while (atomicAdd(&ready[buf_idx], 0) != 0) {}
+            
+            // Load tile to shared memory
+            load_tile(buffer[buf_idx], input, tile, lane_id);
+            __threadfence_block();
+            
+            // Signal consumers
+            if (lane_id == 0) atomicExch(&ready[buf_idx], 1);
+        }
+    }
+    // CONSUMER WARPS (second half)
+    else {
+        int consumer_id = warp_id - num_warps / 2;
+        
+        for (int tile = consumer_id; tile < num_tiles; tile += num_warps / 2) {
+            int buf_idx = tile % 2;
+            
+            // Wait for producers to fill this buffer
+            while (atomicAdd(&ready[buf_idx], 0) != 1) {}
+            __threadfence_block();
+            
+            // Process tile
+            process_tile(buffer[buf_idx], output, tile, lane_id);
+            
+            // Signal producers
+            if (lane_id == 0) atomicExch(&ready[buf_idx], 0);
+        }
+    }
+}
+```
+
+---
+
+## 8.3 Named Barriers (Hopper)
+
+### Efficient Warp-Group Synchronization
+
+```cuda
+// Hopper introduces named barriers for fine-grained sync
+#include <cuda/barrier>
+
+__global__ void hopper_specialized_kernel(...) {
+    // Create barrier for producer-consumer sync
+    __shared__ cuda::barrier<cuda::thread_scope_block> producer_barrier;
+    __shared__ cuda::barrier<cuda::thread_scope_block> consumer_barrier;
+    
+    int warp_id = threadIdx.x / 32;
+    
+    if (threadIdx.x == 0) {
+        init(&producer_barrier, NUM_PRODUCER_THREADS);
+        init(&consumer_barrier, NUM_CONSUMER_THREADS);
+    }
+    __syncthreads();
+    
+    if (warp_id < NUM_PRODUCER_WARPS) {
+        // Producer work
+        load_data(...);
+        producer_barrier.arrive_and_wait();  // Signal consumers
+    } else {
+        // Consumer work
+        producer_barrier.arrive_and_wait();  // Wait for producers
+        process_data(...);
+        consumer_barrier.arrive_and_wait();  // Signal ready for next iteration
+    }
+}
+```
+
+---
+
+## 8.4 When to Use Warp Specialization
+
+### Good Candidates
+
+- **High memory bandwidth kernels**: Separate memory and compute to overlap
+- **Complex pipelines**: Multiple stages with different resource requirements
+- **Persistent kernels**: Long-running kernels that process streams of data
+
+### Poor Candidates
+
+- **Simple element-wise operations**: Overhead exceeds benefit
+- **Uniform workloads**: No asymmetry to exploit
+- **Short-running kernels**: Synchronization overhead dominates
+
+### ⚠️ Pitfall: Load Imbalance Between Roles
+
+```cuda
+// PROBLEM: Producers finish before consumers
+// Producers: 1000 cycles to load
+// Consumers: 5000 cycles to compute
+// Result: Producers idle 80% of the time!
+
+// SOLUTION: Adjust warp allocation
+// Use 2 producer warps, 6 consumer warps instead of 4/4
+```
+
+---
+
+# Pillar 9: Dynamic Parallelism
+
+## 9.1 The Concept
+
+### Kernels Launching Kernels
+
+```cuda
+// Parent kernel launches child kernels from device code
+__global__ void parent_kernel(Node* nodes, int root) {
+    Node& node = nodes[root];
+    
+    if (needs_subdivision(node)) {
+        // Launch child kernels for each sub-node
+        for (int i = 0; i < node.num_children; i++) {
+            child_kernel<<<1, 256>>>(nodes, node.children[i]);
+        }
+        cudaDeviceSynchronize();  // Wait for children
+    }
+    
+    // Process this node after children complete
+    process_node(node);
+}
+```
+
+---
+
+## 9.2 Use Cases
+
+### Adaptive Refinement
+
+```cuda
+// Quadtree/Octree adaptive mesh refinement
+__global__ void refine_cell(Cell* cells, int cell_idx, float threshold) {
+    Cell& cell = cells[cell_idx];
+    
+    float error = compute_error(cell);
+    
+    if (error > threshold) {
+        // Subdivide: create 4 children (quadtree)
+        int child_base = allocate_children(cells);
+        cell.children = child_base;
+        
+        // Launch refinement for each child
+        for (int i = 0; i < 4; i++) {
+            refine_cell<<<1, 256>>>(cells, child_base + i, threshold);
+        }
+        cudaDeviceSynchronize();
+    }
+    
+    // Compute this cell's contribution
+    cell.value = compute_cell_value(cell);
+}
+```
+
+### Irregular Graph Traversal
+
+```cuda
+// BFS on irregular graph
+__global__ void bfs_level(Graph* g, int* frontier, int* next_frontier,
+                          int frontier_size, int* next_size) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    
+    if (idx < frontier_size) {
+        int node = frontier[idx];
+        int degree = g->degree[node];
+        
+        // High-degree nodes get their own kernel
+        if (degree > 1000) {
+            process_high_degree<<<(degree+255)/256, 256>>>(
+                g, node, next_frontier, next_size
+            );
+        } else {
+            // Low-degree nodes processed inline
+            process_low_degree(g, node, next_frontier, next_size);
+        }
+    }
+}
+```
+
+---
+
+## 9.3 The Hidden Costs
+
+### Launch Overhead
+
+```cuda
+// Device-side kernel launch: ~5-20µs overhead
+// This is NOT free recursion!
+
+// TERRIBLE: Launching one kernel per element
+__global__ void bad_recursive(int* data, int n) {
+    if (n == 1) {
+        process_element(data[0]);
+        return;
+    }
+    
+    // Launch 2 children - OVERHEAD DISASTER
+    bad_recursive<<<1, 1>>>(data, n/2);
+    bad_recursive<<<1, 1>>>(data + n/2, n - n/2);
+    cudaDeviceSynchronize();
+}
+// For n=1000000, this creates millions of launches!
+```
+
+### Memory Visibility
+
+```cuda
+// Parent and child have SEPARATE views of global memory
+
+__global__ void parent() {
+    data[0] = 42;
+    // Child might NOT see this write yet!
+    child<<<1, 1>>>();
+    cudaDeviceSynchronize();
+}
+
+__global__ void child() {
+    int x = data[0];  // Might read stale value!
+}
+
+// SOLUTION: Explicit synchronization
+__global__ void parent_correct() {
+    data[0] = 42;
+    __threadfence();  // Ensure visibility
+    child<<<1, 1>>>();
+    cudaDeviceSynchronize();
+}
+```
+
+### Nesting Depth Limits
+
+```cuda
+// Default max depth: 24 levels
+// Can be configured:
+cudaDeviceSetLimit(cudaLimitDevRuntimeSyncDepth, 10);
+
+// Exceeding depth causes launch failure!
+```
+
+---
+
+## 9.4 When to Avoid Dynamic Parallelism
+
+### Usually Better Alternatives
+
+| Scenario | Dynamic Parallelism | Better Alternative |
+|----------|--------------------|--------------------|
+| Fixed recursion depth | Kernel per level | Single kernel with loop |
+| Irregular work | Child per work unit | Persistent threads + queue |
+| Tree traversal | Child per node | Stackless traversal |
+| Small work items | Many tiny children | Batch work, single kernel |
+
+### ⚠️ Pitfall: Using DP When Flattening Works
+
+```cuda
+// WRONG: Dynamic parallelism for parallel-for
+__global__ void outer(float* data, int n) {
+    for (int i = threadIdx.x; i < num_chunks; i += blockDim.x) {
+        process_chunk<<<1, 256>>>(data + i * CHUNK_SIZE);  // NO!
+    }
+}
+
+// CORRECT: Single kernel with proper indexing
+__global__ void flat(float* data, int n) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) process_element(data[idx]);
+}
+```
+
+---
+
+# Pillar 10: Multi-GPU & Distributed GPU Programming
+
+## 10.1 Topology Awareness
+
+### The Physical Reality
+
+```
+Multi-GPU System Topology:
+
+┌─────────────┐     NVLink 4.0      ┌─────────────┐
+│   GPU 0     │◄──────────────────►│   GPU 1     │
+│   (A100)    │    900 GB/s         │   (A100)    │
+└──────┬──────┘                     └──────┬──────┘
+       │ PCIe 4.0 x16                      │
+       │ 32 GB/s                           │
+       ▼                                   ▼
+┌──────────────────────────────────────────────────┐
+│                 CPU (Host)                       │
+│              PCIe Root Complex                   │
+└──────────────────────────────────────────────────┘
+       │
+       ▼
+┌──────────────────────────────────────────────────┐
+│           Network (InfiniBand HDR)               │
+│              200 Gb/s per GPU                    │
+└──────────────────────────────────────────────────┘
+```
+
+### Querying Topology
+
+```cuda
+// Check peer access capability
+int can_access;
+cudaDeviceCanAccessPeer(&can_access, gpu_0, gpu_1);
+
+// Enable peer access (allows direct GPU-to-GPU transfers)
+cudaSetDevice(gpu_0);
+cudaDeviceEnablePeerAccess(gpu_1, 0);
+
+cudaSetDevice(gpu_1);
+cudaDeviceEnablePeerAccess(gpu_0, 0);
+
+// Check connection type
+cudaDeviceP2PAttr attr;
+cudaDeviceGetP2PAttribute(&attr, cudaDevP2PAttrPerformanceRank, gpu_0, gpu_1);
+// Higher rank = faster connection (NVLink > PCIe)
+```
+
+---
+
+## 10.2 Data Transfer Strategies
+
+### Peer-to-Peer (P2P) Transfers
+
+```cuda
+// Direct GPU-to-GPU copy (requires peer access enabled)
+cudaMemcpyPeer(dst_ptr, dst_device, src_ptr, src_device, size);
+
+// Async version with streams
+cudaMemcpyPeerAsync(dst_ptr, dst_device, src_ptr, src_device, size, stream);
+
+// Direct access from kernel (slower but simpler)
+__global__ void kernel_on_gpu0(float* data_on_gpu1) {
+    // Can directly read/write data_on_gpu1
+    // But each access goes over NVLink/PCIe!
+    float val = data_on_gpu1[idx];  // Remote access
+}
+```
+
+### Staged Transfers (CPU as Intermediary)
+
+```cuda
+// When P2P not available, stage through host
+// GPU0 → Host → GPU1
+
+cudaSetDevice(gpu_0);
+cudaMemcpyAsync(host_buffer, gpu0_data, size, cudaMemcpyDeviceToHost, stream0);
+cudaEventRecord(event, stream0);
+
+cudaSetDevice(gpu_1);
+cudaStreamWaitEvent(stream1, event);
+cudaMemcpyAsync(gpu1_data, host_buffer, size, cudaMemcpyHostToDevice, stream1);
+
+// host_buffer MUST be pinned memory for async!
+cudaMallocHost(&host_buffer, size);
+```
+
+---
+
+## 10.3 NCCL: Collective Communication
+
+### Overview
+
+NCCL (NVIDIA Collective Communications Library) provides optimized multi-GPU collective operations.
+
+```cuda
+#include <nccl.h>
+
+// Initialize communicator for 4 GPUs
+ncclComm_t comms[4];
+int devices[4] = {0, 1, 2, 3};
+ncclCommInitAll(comms, 4, devices);
+
+// AllReduce: Sum across all GPUs, result on all GPUs
+for (int i = 0; i < 4; i++) {
+    cudaSetDevice(i);
+    ncclAllReduce(
+        send_buffs[i],      // Input on this GPU
+        recv_buffs[i],      // Output on this GPU
+        count,              // Number of elements
+        ncclFloat,          // Data type
+        ncclSum,            // Reduction operation
+        comms[i],           // Communicator for this GPU
+        streams[i]          // Stream
+    );
+}
+
+// Synchronize all streams
+for (int i = 0; i < 4; i++) {
+    cudaSetDevice(i);
+    cudaStreamSynchronize(streams[i]);
+}
+```
+
+### Common Collectives
+
+| Operation | Description | Use Case |
+|-----------|-------------|----------|
+| `AllReduce` | Reduce + broadcast result to all | Gradient averaging |
+| `Broadcast` | Send from one to all | Parameter distribution |
+| `AllGather` | Gather from all, result on all | Embedding lookup |
+| `ReduceScatter` | Reduce + scatter result | Distributed batch norm |
+| `Send/Recv` | Point-to-point | Pipeline parallelism |
+
+---
+
+## 10.4 GPU Direct RDMA
+
+### Bypassing CPU for Network Transfers
+
+```
+Traditional Path:
+GPU → PCIe → CPU Memory → Network Adapter → Network
+
+GPU Direct RDMA:
+GPU → NVLink/PCIe → Network Adapter → Network
+     (CPU bypassed!)
+```
+
+### Setup Requirements
+
+```cuda
+// Register GPU memory for RDMA
+cudaMalloc(&gpu_buffer, size);
+cudaPointerAttributes attrs;
+cudaPointerGetAttributes(&attrs, gpu_buffer);
+
+// Use with MPI (CUDA-aware MPI required)
+MPI_Send(gpu_buffer, count, MPI_FLOAT, dest, tag, comm);
+// Data sent directly from GPU!
+```
+
+---
+
+## 10.5 Multi-GPU Patterns
+
+### Data Parallelism
+
+```cuda
+// Same model on each GPU, different data batches
+void train_step(float* gradients, int num_gpus) {
+    // 1. Each GPU computes gradients on its batch
+    for (int i = 0; i < num_gpus; i++) {
+        cudaSetDevice(i);
+        compute_gradients<<<grid, block, 0, streams[i]>>>(
+            models[i], batches[i], local_grads[i]
+        );
+    }
+    
+    // 2. AllReduce gradients (NCCL handles ring/tree topology)
+    ncclGroupStart();
+    for (int i = 0; i < num_gpus; i++) {
+        ncclAllReduce(local_grads[i], global_grads[i], 
+                      grad_count, ncclFloat, ncclSum, comms[i], streams[i]);
+    }
+    ncclGroupEnd();
+    
+    // 3. Each GPU applies averaged gradients
+    for (int i = 0; i < num_gpus; i++) {
+        cudaSetDevice(i);
+        apply_gradients<<<grid, block, 0, streams[i]>>>(
+            models[i], global_grads[i]
+        );
+    }
+}
+```
+
+### Model Parallelism (Pipeline)
+
+```cuda
+// Different layers on different GPUs
+// GPU0: Layers 1-3
+// GPU1: Layers 4-6
+// GPU2: Layers 7-9
+
+void forward_pipeline(float* input) {
+    // Stage 1: GPU0 processes layers 1-3
+    cudaSetDevice(0);
+    layers_1_3<<<...>>>(input, activations_3);
+    
+    // Transfer activations to GPU1
+    cudaMemcpyPeerAsync(gpu1_input, 1, activations_3, 0, size, stream);
+    
+    // Stage 2: GPU1 processes layers 4-6
+    cudaSetDevice(1);
+    layers_4_6<<<...>>>(gpu1_input, activations_6);
+    
+    // Transfer to GPU2...
+}
+```
+
+### ⚠️ Pitfall: Synchronization Overhead
+
+```cuda
+// WRONG: Synchronizing after every transfer
+for (int i = 0; i < iterations; i++) {
+    cudaMemcpyPeerAsync(...);
+    cudaDeviceSynchronize();  // Kills pipelining!
+    kernel<<<...>>>();
+    cudaDeviceSynchronize();  // More stalls!
+}
+
+// CORRECT: Use events for minimal synchronization
+cudaEvent_t transfer_done;
+cudaEventCreate(&transfer_done);
+
+cudaMemcpyPeerAsync(..., stream);
+cudaEventRecord(transfer_done, stream);
+
+// On receiving GPU, wait only in stream
+cudaStreamWaitEvent(compute_stream, transfer_done, 0);
+kernel<<<..., compute_stream>>>();
+```
+
+---
+
+# Pillar 11: Architecture-Specific Deep Dives
+
+## 11.1 Ampere Architecture (SM80/SM86)
+
+### Key Features
+
+| Feature | Specification | Impact |
+|---------|---------------|--------|
+| L1 Cache | 192 KB per SM (configurable) | Larger working sets in cache |
+| L2 Cache | Up to 40 MB | Cross-SM data sharing |
+| Memory | HBM2e, 1.5-2 TB/s | Higher bandwidth ceiling |
+| Tensor Cores | 3rd gen, TF32/BF16 | 2x throughput vs. Volta |
+| Async Copy | `cuda::memcpy_async` | True overlap of copy and compute |
+
+### Ampere-Specific Optimizations
+
+```cuda
+// 1. L2 Cache Residency Control
+cudaStreamAttrValue attr;
+attr.accessPolicyWindow.base_ptr = (void*)frequently_accessed;
+attr.accessPolicyWindow.num_bytes = size;
+attr.accessPolicyWindow.hitRatio = 1.0f;
+attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
+
+// 2. TF32 for Training (19-bit precision, good for gradients)
+cublasSetMathMode(handle, CUBLAS_TF32_TENSOR_OP_MATH);
+
+// 3. Async Copy to Shared Memory
+#include <cuda/pipeline>
+__shared__ float smem[256];
+cuda::memcpy_async(smem, global_ptr, sizeof(float) * 256, pipe);
+```
+
+---
+
+## 11.2 Hopper Architecture (SM90)
+
+### Revolutionary Features
+
+| Feature | Specification | Impact |
+|---------|---------------|--------|
+| Thread Block Clusters | Up to 16 blocks | Cross-block shared memory |
+| TMA | Tensor Memory Accelerator | Hardware-managed tensor copies |
+| DPX Instructions | Dynamic programming | 7x speedup for DP algorithms |
+| FP8 Tensor Cores | E4M3/E5M2 formats | 2x throughput vs. FP16 |
+| Distributed Shared Memory | 228 KB accessible across cluster | Larger tile sizes |
+
+### Thread Block Clusters
+
+```cuda
+// Cluster: Group of cooperating thread blocks
+// Can access each other's shared memory!
+
+__cluster_dims__(2, 2, 1)  // 2x2 cluster of blocks
+__global__ void cluster_kernel(float* data) {
+    // Get cluster info
+    namespace cg = cooperative_groups;
+    cg::cluster_group cluster = cg::this_cluster();
+    
+    // Distributed shared memory: access other blocks' shared memory
+    __shared__ float local_smem[256];
+    
+    // Get pointer to neighbor block's shared memory
+    unsigned int neighbor_rank = (cluster.block_rank() + 1) % cluster.num_blocks();
+    float* neighbor_smem = cluster.map_shared_rank(local_smem, neighbor_rank);
+    
+    // Can now read/write neighbor_smem!
+    float val = neighbor_smem[threadIdx.x];
+}
+```
+
+### Tensor Memory Accelerator (TMA)
+
+```cuda
+// TMA: Hardware unit for async tensor copies
+// Handles address generation, bounds checking, format conversion
+
+#include <cuda/barrier>
+
+__global__ void tma_kernel(const __grid_constant__ CUtensorMap tensor_map) {
+    __shared__ alignas(128) float smem[TILE_M][TILE_N];
+    __shared__ cuda::barrier<cuda::thread_scope_block> bar;
+    
+    if (threadIdx.x == 0) {
+        init(&bar, blockDim.x);
+        
+        // TMA copy: ONE thread initiates, hardware does the rest
+        uint64_t* mbar_ptr = (uint64_t*)&bar;
+        cuda::memcpy_async(
+            &smem[0][0],
+            tensor_map,
+            {blockIdx.x * TILE_M, blockIdx.y * TILE_N},  // Coordinates
+            mbar_ptr
+        );
+    }
+    __syncthreads();
+    
+    bar.arrive_and_wait();  // Efficient barrier with TMA completion
+    
+    // smem now contains the tile
+}
+```
+
+### DPX Instructions
+
+```cuda
+// Hardware acceleration for dynamic programming primitives
+// Smith-Waterman, Needleman-Wunsch, Viterbi, etc.
+
+// Example: Accelerated max and add (common in DP)
+__device__ int dp_step(int diag, int up, int left, int match_score) {
+    // DPX instruction: computes max of 3 values + adds
+    return __viaddmax_s32(diag + match_score, up - GAP, left - GAP);
+}
+```
+
+---
+
+## 11.3 Cross-Architecture Compatibility
+
+### Version Detection
+
+```cuda
+// Compile-time architecture detection
+#if __CUDA_ARCH__ >= 900
+    // Hopper-specific code
+    #define USE_TMA 1
+    #define USE_CLUSTERS 1
+#elif __CUDA_ARCH__ >= 800
+    // Ampere-specific code
+    #define USE_ASYNC_COPY 1
+#elif __CUDA_ARCH__ >= 700
+    // Volta-specific code
+    #define USE_TENSOR_CORES 1
+#endif
+
+// Runtime detection
+cudaDeviceProp prop;
+cudaGetDeviceProperties(&prop, 0);
+int sm_version = prop.major * 10 + prop.minor;
+
+if (sm_version >= 90) {
+    // Use Hopper features
+} else if (sm_version >= 80) {
+    // Use Ampere features
+}
+```
+
+### Fat Binary Compilation
+
+```bash
+# Compile for multiple architectures
+nvcc -gencode arch=compute_80,code=sm_80 \  # Ampere
+     -gencode arch=compute_90,code=sm_90 \  # Hopper
+     -gencode arch=compute_90,code=compute_90 \  # PTX for future
+     kernel.cu -o kernel
+```
 
 ---
 
@@ -1555,44 +2677,40 @@ This problem has no single optimal solution. The expert approach is to **profile
 
 ---
 
-# Recommended Implementation Sequence
+# Recommended Study Sequence
 
 ```
-Week 1-2: Pillar 1 (Execution Model)
-├── Day 1-3: Warp shuffle exercises
-├── Day 4-5: Synchronization experiments
-└── Day 6-7: Occupancy vs. ILP benchmarks
+Phase 1: Foundations (Weeks 1-4)
+├── Pillar 1: Execution Model, Synchronization, Communication
+├── Pillar 2: Memory Hierarchy & Data Movement
+└── Pillar 5: Profiling, Bottlenecks, Debugging
 
-Week 3-4: Pillar 2 (Memory Hierarchy)
-├── Day 1-3: Coalescing and vectorization
-├── Day 4-5: Shared memory tiling
-└── Day 6-7: Cache experiments
+Phase 2: Algorithms & Patterns (Weeks 5-8)
+├── Pillar 3: Parallel Algorithmic Patterns & Data Structures
+├── Pillar 7: Kernel Fusion Strategies
+└── Pillar 8: Warp Specialization
 
-Week 5-6: Pillar 3 (Algorithms) + Exercise 1
-├── Day 1-3: Reduction evolution
-├── Day 4-5: Histogram implementation
-└── Day 6-7: Profile and optimize
+Phase 3: Hardware & Async (Weeks 9-12)
+├── Pillar 4: Hardware-Specific & Asynchronous Optimization
+├── Pillar 9: Dynamic Parallelism
+└── Pillar 11: Architecture-Specific Deep Dives
 
-Week 7-8: Pillar 4 (Async/Hardware) + Exercise 2
-├── Day 1-3: Async copy experiments
-├── Day 4-5: CUDA Graphs
-└── Day 6-7: Merge sort implementation
-
-Week 9-10: Pillar 5 (Profiling) + Exercise 3
-├── Day 1-3: Nsight Compute deep dive
-├── Day 4-7: SpMV implementation
-└── Final: Profile, iterate, optimize
+Phase 4: Advanced & Distributed (Weeks 13-16)
+├── Pillar 6: PTX/SASS Analysis & Compiler Interaction
+└── Pillar 10: Multi-GPU & Distributed GPU Programming
 ```
 
 ---
 
 # Additional Resources
 
-- CUDA C++ Programming Guide: The definitive reference
-- Nsight Compute Documentation: Metric explanations
-- GTC Presentations: "CUDA Optimization" sessions (annual updates)
-- GPU Gems 3, Chapter 39: Parallel Prefix Sum
-- "Programming Massively Parallel Processors" by Kirk & Hwu
+- **CUDA C++ Programming Guide**: The definitive reference
+- **Nsight Compute Documentation**: Metric explanations
+- **GTC Presentations**: "CUDA Optimization" sessions (annual updates)
+- **GPU Gems 3, Chapter 39**: Parallel Prefix Sum
+- **"Programming Massively Parallel Processors"** by Kirk & Hwu
+- **CUTLASS**: NVIDIA's template library for efficient GEMM
+- **NCCL Documentation**: Multi-GPU collective operations
 
 ---
 
