@@ -1,4 +1,4 @@
-# GPU Performance Engineering: Advanced Training Curriculum
+# GPU Performance Engineering: Advanced Training Curriculum from Claude
 
 > **Audience**: Proficient C99/C++ developer with CUDA syntax familiarity  
 > **Goal**: Mental model transformation from sequential CPU to massively parallel GPU computation  
