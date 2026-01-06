@@ -6,6 +6,9 @@
 
 ---
 
+**ALL EXPLANATIONS/THEORY ARE GENERATED WITH CLAUDE**
+
+
 ## Foundational Mental Model Shift
 
 Before diving into specifics, internalize this fundamental truth:
